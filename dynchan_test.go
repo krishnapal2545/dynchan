@@ -92,6 +92,7 @@ func TestRange(t *testing.T) {
 func BenchmarkDynChan(b *testing.B) {
 	dc := New[int]()
 	go func() {
+		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			dc.Send(i)
 		}
@@ -109,6 +110,7 @@ func BenchmarkDynChan(b *testing.B) {
 func BenchmarkNativeChan(b *testing.B) {
 	ch := make(chan int, 1024)
 	go func() {
+		b.ResetTimer()
 		for i := 0; b.Loop(); i++ {
 			ch <- i
 		}
@@ -125,17 +127,17 @@ func BenchmarkDynChan_OneFastProducerOneSlowConsumer(b *testing.B) {
 	// Slow consumer goroutine
 	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
-			v, ok := dc.Recv()
+			_, ok := dc.Recv()
 			if !ok {
 				break
 			}
-			_ = v
 			time.Sleep(10 * time.Microsecond) // simulate slow processing
 		}
-		close(done)
 	}()
 
+	b.ResetTimer()
 	// Fast producer
 	for i := 0; b.Loop(); i++ {
 		dc.Send(i)
@@ -158,6 +160,7 @@ func BenchmarkNativeChan_OneFastProducerOneSlowConsumer(b *testing.B) {
 		close(done)
 	}()
 
+	b.ResetTimer()
 	// Fast producer
 	for i := 0; b.Loop(); i++ {
 		ch <- i

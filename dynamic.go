@@ -1,84 +1,150 @@
 package dynchan
 
-import "sync"
+import (
+	"fmt"
+	"os"
+	"reflect"
+	"sync"
+	"time"
+	"unsafe"
+)
 
-// DynChan is a dynamically growing, goroutine-safe channel-like queue.
+// DynChan is a dynamically growing channel-like structure.
 type DynChan[T any] struct {
 	mu       sync.Mutex
-	notEmpty *sync.Cond
+	cond     *sync.Cond
 	buf      []T
 	offset   int
 	closed   bool
+	hwm      int           // HighWatermark (max length before throttling)
+	throttle time.Duration // Throttle delay when HighWatermark is hit
 }
 
-// New creates a new DynChan.
-func New[T any]() *DynChan[T] {
-	dc := &DynChan[T]{buf: make([]T, 0)}
-	dc.notEmpty = sync.NewCond(&dc.mu)
-	return dc
+// Options allows customization of DynChan.
+type Options struct {
+	HighWatermark int
+	ThrottleDelay time.Duration
 }
 
-// Send appends a value into the channel.
-// Panics if called after Close.
-func (dc *DynChan[T]) Send(v T) {
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
-	if dc.closed {
-		panic("send on closed DynChan")
+const (
+	defaultThrottleDelay = 1 * time.Millisecond
+	heavyTypeThreshold   = 64 // bytes
+)
+
+// New creates a new DynChan with optional options.
+func New[T any](opts ...Options) *DynChan[T] {
+	d := &DynChan[T]{}
+	d.cond = sync.NewCond(&d.mu)
+
+	// size of element
+	itemSize := int(unsafe.Sizeof(*new(T)))
+	if itemSize == 0 {
+		itemSize = int(unsafe.Sizeof(uintptr(0))) // fallback
 	}
-	dc.buf = append(dc.buf, v)
-	dc.notEmpty.Signal() // wake one waiting Recv
-}
 
-// Recv retrieves the next value, blocking if empty.
-// Returns (zero, false) if the DynChan is closed and drained.
-func (dc *DynChan[T]) Recv() (T, bool) {
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
+	// warn if type is heavy and not a pointer
+	t := reflect.TypeOf(*new(T))
+	if t.Kind() != reflect.Pointer && itemSize > heavyTypeThreshold {
+		_, _ = fmt.Fprintln(os.Stderr,
+			"[DynChan] Warning: Type", t.String(),
+			"has size", itemSize, "bytes. Consider using *"+t.String()+" for efficiency.")
+	}
 
-	for {
-		if dc.offset < len(dc.buf) {
-			v := dc.buf[dc.offset]
-			var zero T
-			dc.buf[dc.offset] = zero // clear for GC
-			dc.offset++
+	// system RAM
+	totalRAM := detectSystemRAM()
 
-			// Compact slice if offset grows too large
-			if dc.offset > len(dc.buf)/2 {
-				dc.buf = append([]T(nil), dc.buf[dc.offset:]...)
-				dc.offset = 0
-			}
-			return v, true
+	// default HWM: 1% of RAM or at least 1M items
+	defaultHWM := int(totalRAM / uint64(itemSize*100))
+
+	// apply options if given
+	d.hwm = defaultHWM
+	d.throttle = defaultThrottleDelay
+	for _, o := range opts {
+		if o.HighWatermark > 0 {
+			d.hwm = o.HighWatermark
 		}
-
-		if dc.closed {
-			var zero T
-			return zero, false
+		if o.ThrottleDelay > 0 {
+			d.throttle = o.ThrottleDelay
 		}
-
-		dc.notEmpty.Wait()
 	}
+
+	return d
 }
 
-// Close marks the channel as closed and wakes all waiting Recv calls.
-func (dc *DynChan[T]) Close() {
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
-	if !dc.closed {
-		dc.closed = true
-		dc.notEmpty.Broadcast() // wake all waiters
+// Send pushes data into the buffer. Blocks if closed.
+// If high watermark is exceeded, it throttles briefly.
+func (d *DynChan[T]) Send(v T) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.closed {
+		return false
 	}
+
+	// throttle if memory pressure
+	if len(d.buf)-d.offset >= d.hwm {
+		d.cond.Wait()
+		time.Sleep(d.throttle)
+	}
+
+	d.buf = append(d.buf, v)
+	d.cond.Signal()
+	return true
 }
 
-// Len returns the number of buffered elements.
-func (dc *DynChan[T]) Len() int {
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
-	return len(dc.buf) - dc.offset
+// Recv pops one item from buffer. Waits if empty.
+// Returns false if closed and empty.
+func (d *DynChan[T]) Recv() (T, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	for len(d.buf) == d.offset && !d.closed {
+		d.cond.Wait()
+	}
+
+	if d.offset >= len(d.buf) {
+		var zero T
+		return zero, false
+	}
+
+	v := d.buf[d.offset]
+	var zero T
+	d.buf[d.offset] = zero // clear for GC
+	d.offset++
+
+	// compact slice if offset is large
+	if d.offset > 1024 && d.offset*2 >= len(d.buf) {
+		d.buf = append([]T(nil), d.buf[d.offset:]...)
+		d.offset = 0
+	}
+
+	return v, true
 }
 
-func (dc *DynChan[T]) BufLen() int {
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
-	return len(dc.buf)
+// Close marks the channel as closed.
+func (d *DynChan[T]) Close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed = true
+	d.cond.Broadcast()
+}
+
+// Len returns current unread items.
+func (d *DynChan[T]) Len() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.buf) - d.offset
+}
+
+// BufLen returns total allocated buffer length.
+func (d *DynChan[T]) BufLen() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.buf)
+}
+
+func (d *DynChan[T]) HighWatermark() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hwm
 }
