@@ -1,5 +1,9 @@
 # DynChan
 
+<p align="center">
+  <img src="logo.png" alt="Dynchan Logo" width="200"/>
+</p>
+
 **DynChan** is a high-performance, dynamic Go channel library with unbounded buffer support. It adapts its internal capacity based on system RAM and type size, providing fast asynchronous communication between producers and consumers.  
 
 ---
