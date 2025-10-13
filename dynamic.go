@@ -121,6 +121,32 @@ func (d *DynChan[T]) Recv() (T, bool) {
 	return v, true
 }
 
+// RecvBatch returns all buffered items at once and clears the buffer.
+// If the channel is closed and no data left, it returns nil, false.
+func (d *DynChan[T]) RecvBatch() ([]T, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	for len(d.buf)-d.offset == 0 && !d.closed {
+		d.cond.Wait()
+	}
+
+	// if closed and buffer is empty
+	if len(d.buf)-d.offset == 0 && d.closed {
+		return nil, false
+	}
+
+	// Take the remaining buffer
+	batch := append([]T(nil), d.buf[d.offset:]...)
+
+	// Reset the buffer
+	d.buf = d.buf[:0]
+	d.offset = 0
+
+	return batch, true
+}
+
+
 // Close marks the channel as closed.
 func (d *DynChan[T]) Close() {
 	d.mu.Lock()

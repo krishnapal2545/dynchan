@@ -2,6 +2,7 @@ package dynchan
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -84,6 +85,33 @@ func TestRange(t *testing.T) {
 	}
 	if count != 3 {
 		t.Fatalf("expected 3 values, got %d", count)
+	}
+}
+
+func TestRecvBatch(t *testing.T) {
+	dc := New[int]()
+
+	go func() {
+		for i := range 100 {
+			dc.Send(i)
+			time.Sleep(1 * time.Millisecond)
+		}
+		dc.Close()
+	}()
+
+	total := 0
+	for {
+		batch, ok := dc.RecvBatch()
+		if !ok {
+			break
+		}
+		fmt.Printf("Received batch: %v\n", batch)
+		total += len(batch)
+		time.Sleep(10 * time.Millisecond) // simulate processing time
+	}
+
+	if total != 100 {
+		t.Fatalf("Expected to receive 100 items, got %d", total)
 	}
 }
 
@@ -219,5 +247,32 @@ func BenchmarkNativeChan_1FastProd1SlowCons(b *testing.B) {
 	}
 
 	close(ch)
+	<-done
+}
+
+func BenchmarkDynChan_RecvBatch(b *testing.B) {
+	dc := New[int]()
+
+	// Slow consumer goroutine
+	done := make(chan struct{})
+	go func() {
+		for {
+			v, ok := dc.RecvBatch()
+			if !ok {
+				break
+			}
+			fmt.Println(v)
+			time.Sleep(10000 * time.Microsecond) // simulate slow consumer
+		}
+		close(done)
+	}()
+
+	// Fast producer
+	for i := 0; b.Loop(); i++ {
+		dc.Send(i)
+		time.Sleep(1 * time.Microsecond) // simulate fast producer
+	}
+
+	dc.Close()
 	<-done
 }
